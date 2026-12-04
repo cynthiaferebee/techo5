@@ -236,5 +236,33 @@ func TestReverberantRoomDoubleClap(t *testing.T) {
 		if n := runReverb(tc.lim, []int{25, 25}, 60.0); n != 0 {
 			t.Errorf("%s reverberant triple clap (250ms, 250ms): heard %d, want 0", tc.name, n)
 		}
+		if n := runReverb(tc.lim, []int{25, 25, 25}, 60.0); n != 0 {
+			t.Errorf("%s reverberant four-clap applause: heard %d, want 0", tc.name, n)
+		}
+	}
+}
+
+// Continuous applause or kitchen clatter must not trigger a double clap on its final two hits,
+// while a deliberate double clap after a brief quiet pause (or after one unlike sound) still fires.
+func TestClatterTailDoesNotTrigger(t *testing.T) {
+	for name, script := range map[string]string{
+		"four claps":              repeat("xx"+repeat(".", 25), 4) + repeat(".", 80),
+		"six claps applause":      repeat("xx"+repeat(".", 25), 6) + repeat(".", 80),
+		"rapid bounce then clap":  "xx" + repeat(".", 8) + "xx" + repeat(".", 22) + "xx" + repeat(".", 80),
+		"long sound then clatter": repeat("x", 25) + repeat(".", 15) + "xx" + repeat(".", 25) + "xx" + repeat(".", 80),
+	} {
+		for _, lim := range []limits{normal, strict} {
+			if n, _ := runWith(lim, script); n != 0 {
+				t.Errorf("%s heard %d double claps, want 0", name, n)
+			}
+		}
+	}
+	afterQuiet := repeat("xx"+repeat(".", 25), 4) + repeat(".", 50) + "xx" + repeat(".", 25) + "xx" + repeat(".", 60)
+	if n, _ := runWith(strict, afterQuiet); n != 1 {
+		t.Errorf("double clap after clatter + 500ms quiet heard %d, want 1", n)
+	}
+	afterUnlike := "qq" + repeat(".", 30) + "xx" + repeat(".", 25) + "xx" + repeat(".", 60)
+	if n, _ := runWith(normal, afterUnlike); n != 1 {
+		t.Errorf("double clap after unlike noise heard %d, want 1", n)
 	}
 }
