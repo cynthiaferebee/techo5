@@ -102,6 +102,7 @@ type detector struct {
 	sinceFirst int
 	claps      int
 	quiet      int
+	cooldown   int // quiet blocks required before a new double clap may start (after clatter/applause)
 
 	// heard is the double clap add last answered true for.
 	heard pair
@@ -156,7 +157,7 @@ func (d *detector) add(b []int16) bool {
 	var ended *clap
 	switch {
 	case d.inClap < 0:
-		sharp := prevOver < onsetFrom || (d.claps > 0 && over-prevOver >= reverbJump)
+		sharp := prevOver < onsetFrom || ((d.claps > 0 || d.cooldown > 0) && over-prevOver >= reverbJump)
 		if over >= d.over && sharp && brightness >= d.bright {
 			d.inClap, d.peak, d.onsetBright = 0, over, brightness
 		}
@@ -172,13 +173,16 @@ func (d *detector) add(b []int16) bool {
 			if d.trace != nil {
 				d.trace("too_long", d.peak, prevOver, d.onsetBright, d.inClap, d.sinceFirst*10)
 			}
-			d.inClap, d.claps = -1, 0
+			d.inClap, d.claps, d.cooldown = -1, 0, quietAfter
 		}
 	}
 
 	// The room's level, from blocks that are not a clap. Do not let clap 1's reverb tail inflate
 	// the floor before clap 2 arrives, or two physically identical claps look 6-10 dB apart.
 	if d.inClap < 0 && ended == nil {
+		if d.cooldown > 0 {
+			d.cooldown--
+		}
 		if rms < d.floor {
 			d.floor = math.Max(d.floor+(rms-d.floor)*floorDown, leastFloor)
 		} else if d.claps == 0 {
@@ -190,6 +194,13 @@ func (d *detector) add(b []int16) bool {
 		d.sinceFirst++
 	}
 	if ended != nil {
+		if d.cooldown > 0 {
+			if d.trace != nil {
+				d.trace("cooldown", ended.peak, prevOver, ended.bright, ended.blocks, d.cooldown*10)
+			}
+			d.cooldown, d.claps = quietAfter, 0
+			return false
+		}
 		switch {
 		case d.claps == 1 && d.sinceFirst >= twoApartMin && d.sinceFirst <= twoApartMax && d.alike(d.first, *ended):
 			d.claps, d.quiet = 2, 0
@@ -197,13 +208,17 @@ func (d *detector) add(b []int16) bool {
 			if d.trace != nil {
 				d.trace("pair_pending", ended.peak, d.first.peak, ended.bright, ended.blocks, d.sinceFirst*10)
 			}
+		case d.claps == 1 && d.sinceFirst < twoApartMin:
+			// Rapid multi-hit / clatter: do not promote the bounce into clap 1 of a trailing pair.
+			if d.trace != nil {
+				d.trace("too_close", ended.peak, d.first.peak, ended.bright, ended.blocks, d.sinceFirst*10)
+			}
+			d.claps, d.cooldown = 0, quietAfter
 		default:
 			if d.trace != nil {
 				if d.claps == 1 {
 					reason := "unlike"
-					if d.sinceFirst < twoApartMin {
-						reason = "too_close"
-					} else if d.sinceFirst > twoApartMax {
+					if d.sinceFirst > twoApartMax {
 						reason = "too_far"
 					}
 					d.trace(reason, ended.peak, d.first.peak, ended.bright, ended.blocks, d.sinceFirst*10)
@@ -211,7 +226,7 @@ func (d *detector) add(b []int16) bool {
 					d.trace("first", ended.peak, prevOver, ended.bright, ended.blocks, 0)
 				}
 			}
-			// The first, a third, one too late, too soon or unlike the first: start again from this one.
+			// The first, one too late or unlike the first: start again from this one.
 			d.claps, d.sinceFirst, d.first = 1, 0, *ended
 		}
 		return false
@@ -224,7 +239,7 @@ func (d *detector) add(b []int16) bool {
 			if d.trace != nil {
 				d.trace("third_clap", over, prevOver, brightness, d.quiet, d.next.apart*10)
 			}
-			d.claps = 0 // something clap-like right after: applause, not a double clap
+			d.claps, d.cooldown = 0, quietAfter // applause/clatter: wait for quiet before starting again
 			return false
 		}
 		d.quiet++
@@ -250,4 +265,4 @@ func abs(n int) int {
 }
 
 // reset forgets everything but the room's level, for when the device made a sound or was listening.
-func (d *detector) reset() { d.inClap, d.claps, d.sinceFirst, d.quiet = -1, 0, 0, 0 }
+func (d *detector) reset() { d.inClap, d.claps, d.sinceFirst, d.quiet, d.cooldown = -1, 0, 0, 0, 0 }

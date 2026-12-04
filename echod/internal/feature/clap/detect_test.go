@@ -178,60 +178,93 @@ func TestADoubleClapKeepsWhatItMeasured(t *testing.T) {
 // 200-400 ms later. Stock onsetFrom (<6 dB) rejected all of these; reverbJump must hear them while
 // still rejecting three claps in the same reverb.
 func TestReverberantKitchenDoubleClap(t *testing.T) {
-	runReverb := func(gaps []int, rt60Blocks float64) int {
-		r := rand.New(rand.NewPCG(42, 99))
-		d := newDetector(normal)
-		for range 100 {
-			d.add(room(r))
-		}
-		// Build a block sequence with exponential reverb decay from each clap (+53 dB over room ~60 -> amp ~25000).
-		clapStarts := []int{0}
-		pos := 0
-		for _, g := range gaps {
-			pos += g
-			clapStarts = append(clapStarts, pos)
-		}
-		total := pos + 100
-		heard := 0
-		env := 0.0
-		decay := math.Pow(10, -3.0/rt60Blocks) // -60 dB over rt60Blocks
-		clapIdx := 0
-		for blk := range total {
-			env *= decay
-			if clapIdx < len(clapStarts) && blk == clapStarts[clapIdx] {
-				env = 25000.0
-				clapIdx++
+	for _, tc := range []struct {
+		name string
+		lim  limits
+	}{
+		{"normal", normal},
+		{"strict", strict},
+	} {
+		runWithLim := func(gaps []int, rt60Blocks float64) int {
+			r := rand.New(rand.NewPCG(42, 99))
+			d := newDetector(tc.lim)
+			for range 100 {
+				d.add(room(r))
 			}
-			b := room(r)
-			if env > 1.0 {
-				a := int(env)
-				if a > 30000 {
-					a = 30000
+			clapStarts := []int{0}
+			pos := 0
+			for _, g := range gaps {
+				pos += g
+				clapStarts = append(clapStarts, pos)
+			}
+			total := pos + 100
+			heard := 0
+			env := 0.0
+			decay := math.Pow(10, -3.0/rt60Blocks)
+			clapIdx := 0
+			for blk := range total {
+				env *= decay
+				if clapIdx < len(clapStarts) && blk == clapStarts[clapIdx] {
+					env = 25000.0
+					clapIdx++
 				}
-				tail := loud(r, a)
-				for i := range b {
-					v := int(b[i]) + int(tail[i])
-					if v > 32767 {
-						v = 32767
-					} else if v < -32768 {
-						v = -32768
+				b := room(r)
+				if env > 1.0 {
+					a := min(int(env), 30000)
+					tail := loud(r, a)
+					for i := range b {
+						v := int(b[i]) + int(tail[i])
+						if v > 32767 {
+							v = 32767
+						} else if v < -32768 {
+							v = -32768
+						}
+						b[i] = int16(v)
 					}
-					b[i] = int16(v)
+				}
+				if d.add(b) {
+					heard++
 				}
 			}
-			if d.add(b) {
-				heard++
+			return heard
+		}
+		for _, gap := range []int{18, 25, 35, 50, 75} {
+			if n := runWithLim([]int{gap}, 60.0); n != 1 {
+				t.Errorf("%s reverberant double clap at %dms apart: heard %d, want 1", tc.name, gap*10, n)
 			}
 		}
-		return heard
-	}
-
-	for _, gap := range []int{18, 25, 35, 50, 75} {
-		if n := runReverb([]int{gap}, 60.0); n != 1 {
-			t.Errorf("reverberant double clap at %dms apart: heard %d, want 1", gap*10, n)
+		if n := runWithLim([]int{25, 25}, 60.0); n != 0 {
+			t.Errorf("%s reverberant triple clap (250ms, 250ms): heard %d, want 0", tc.name, n)
+		}
+		if n := runWithLim([]int{25, 25, 25}, 60.0); n != 0 {
+			t.Errorf("%s reverberant four-clap applause: heard %d, want 0", tc.name, n)
 		}
 	}
-	if n := runReverb([]int{25, 25}, 60.0); n != 0 {
-		t.Errorf("reverberant triple clap (250ms, 250ms): heard %d, want 0", n)
+}
+
+// Continuous applause or kitchen clatter must not trigger a double clap on its final two hits,
+// while a deliberate double clap after a brief quiet pause (or after one unlike sound) still fires.
+func TestClatterTailDoesNotTrigger(t *testing.T) {
+	for name, script := range map[string]string{
+		"four claps":              repeat("xx"+repeat(".", 25), 4) + repeat(".", 80),
+		"six claps applause":      repeat("xx"+repeat(".", 25), 6) + repeat(".", 80),
+		"rapid bounce then clap":  "xx" + repeat(".", 8) + "xx" + repeat(".", 22) + "xx" + repeat(".", 80),
+		"long sound then clatter": repeat("x", 25) + repeat(".", 15) + "xx" + repeat(".", 25) + "xx" + repeat(".", 80),
+	} {
+		for _, lim := range []limits{normal, strict} {
+			if n, _ := runWith(lim, script); n != 0 {
+				t.Errorf("%s heard %d double claps, want 0", name, n)
+			}
+		}
+	}
+	// After clatter stops and 500ms of quiet passes, a deliberate double clap still fires.
+	afterQuiet := repeat("xx"+repeat(".", 25), 4) + repeat(".", 50) + "xx" + repeat(".", 25) + "xx" + repeat(".", 60)
+	if n, _ := runWith(strict, afterQuiet); n != 1 {
+		t.Errorf("double clap after clatter + 500ms quiet heard %d, want 1", n)
+	}
+	// A single quieter sound followed 300ms later by a loud deliberate double clap still fires.
+	afterUnlike := "qq" + repeat(".", 30) + "xx" + repeat(".", 25) + "xx" + repeat(".", 60)
+	if n, _ := runWith(normal, afterUnlike); n != 1 {
+		t.Errorf("double clap after unlike noise heard %d, want 1", n)
 	}
 }
