@@ -22,19 +22,23 @@ const (
 	// starts from about the room.
 	onsetFrom = 6.0
 
+	// reverbJump is how far a second (or subsequent) clap must jump above the previous block in a single
+	// 10 ms step when the first clap's reverb tail has not yet decayed below onsetFrom.
+	reverbJump = 12.0
+
 	// clapDrop is how far under its own peak a clap has to fall within clapLongest blocks for it to have
 	// been short.
-	clapDrop    = 15.0
-	clapLongest = 12 // blocks: 120 ms
+	clapDrop    = 12.0
+	clapLongest = 20 // blocks: 200 ms
 
-	// twoApart is the gap between the ends of the two claps, in blocks: 150 to 700 ms, a deliberate double
+	// twoApart is the gap between the ends of the two claps, in blocks: 150 to 850 ms, a deliberate double
 	// clap and not one clap's echo or a round of applause.
 	twoApartMin = 15
-	twoApartMax = 70
+	twoApartMax = 85
 
-	// quietAfter is how long after the second clap nothing else clap-like may come, in blocks: 400 ms,
+	// quietAfter is how long after the second clap nothing else clap-like may come, in blocks: 350 ms,
 	// so applause and drumming are not taken for two claps.
-	quietAfter = 40
+	quietAfter = 35
 
 	// floorDown and floorUp are how much of the way to a block's level the room's level moves.
 	floorDown = 0.3
@@ -63,7 +67,7 @@ type limits struct {
 // (#373): louder over the room, brighter, and the two more alike, since a dropped thing's bounce is
 // quieter and shorter than the hit was, where two claps by one person match.
 var (
-	normal = limits{over: 18, bright: 0.5, alikeDB: 6, alikeBlocks: 4}
+	normal = limits{over: 18, bright: 0.5, alikeDB: 6, alikeBlocks: 6}
 	strict = limits{over: 24, bright: 0.8, alikeDB: 3, alikeBlocks: 2}
 )
 
@@ -149,7 +153,8 @@ func (d *detector) add(b []int16) bool {
 	var ended *clap
 	switch {
 	case d.inClap < 0:
-		if over >= d.over && prevOver < onsetFrom && brightness >= d.bright {
+		sharp := prevOver < onsetFrom || (d.claps > 0 && over-prevOver >= reverbJump)
+		if over >= d.over && sharp && brightness >= d.bright {
 			d.inClap, d.peak, d.onsetBright = 0, over, brightness
 		}
 	default:
@@ -165,13 +170,14 @@ func (d *detector) add(b []int16) bool {
 		}
 	}
 
-	// The room's level, from blocks that are not a clap.
+	// The room's level, from blocks that are not a clap. Do not let the first clap's reverb tail
+	// inflate the floor while waiting for the second clap, or two identical claps read several dB apart.
 	if d.inClap < 0 && ended == nil {
-		step := floorUp
 		if rms < d.floor {
-			step = floorDown
+			d.floor = math.Max(d.floor+(rms-d.floor)*floorDown, leastFloor)
+		} else if d.claps == 0 {
+			d.floor = math.Max(d.floor+(rms-d.floor)*floorUp, leastFloor)
 		}
-		d.floor = math.Max(d.floor+(rms-d.floor)*step, leastFloor)
 	}
 
 	if d.claps > 0 {

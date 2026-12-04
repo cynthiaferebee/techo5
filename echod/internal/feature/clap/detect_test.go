@@ -172,3 +172,69 @@ func TestADoubleClapKeepsWhatItMeasured(t *testing.T) {
 		t.Errorf("%d blocks apart, want %d to %d", p.apart, twoApartMin, twoApartMax)
 	}
 }
+
+// In a hard-surfaced room (RT60 ~0.6 s), a loud first clap leaves a reverb tail still 15-30 dB over
+// the room floor when the second clap lands 180-500 ms later. Both Normal and Strict should hear a
+// normal-tempo double clap through that tail while still rejecting a third clap.
+func TestReverberantRoomDoubleClap(t *testing.T) {
+	runReverb := func(l limits, gaps []int, rt60Blocks float64) int {
+		r := rand.New(rand.NewPCG(42, 99))
+		d := newDetector(l)
+		for range 100 {
+			d.add(room(r))
+		}
+		clapStarts := []int{0}
+		pos := 0
+		for _, g := range gaps {
+			pos += g
+			clapStarts = append(clapStarts, pos)
+		}
+		total := pos + 100
+		heard := 0
+		env := 0.0
+		decay := math.Pow(10, -3.0/rt60Blocks) // -60 dB over rt60Blocks
+		clapIdx := 0
+		for blk := range total {
+			env *= decay
+			if clapIdx < len(clapStarts) && blk == clapStarts[clapIdx] {
+				env = 25000.0
+				clapIdx++
+			}
+			b := room(r)
+			if env > 1.0 {
+				a := min(int(env), 30000)
+				tail := loud(r, a)
+				for i := range b {
+					v := int(b[i]) + int(tail[i])
+					if v > 32767 {
+						v = 32767
+					} else if v < -32768 {
+						v = -32768
+					}
+					b[i] = int16(v)
+				}
+			}
+			if d.add(b) {
+				heard++
+			}
+		}
+		return heard
+	}
+
+	for _, tc := range []struct {
+		name string
+		lim  limits
+	}{
+		{"normal", normal},
+		{"strict", strict},
+	} {
+		for _, gap := range []int{18, 25, 35, 50, 75} {
+			if n := runReverb(tc.lim, []int{gap}, 60.0); n != 1 {
+				t.Errorf("%s reverberant double clap at %dms apart: heard %d, want 1", tc.name, gap*10, n)
+			}
+		}
+		if n := runReverb(tc.lim, []int{25, 25}, 60.0); n != 0 {
+			t.Errorf("%s reverberant triple clap (250ms, 250ms): heard %d, want 0", tc.name, n)
+		}
+	}
+}
