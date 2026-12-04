@@ -22,19 +22,23 @@ const (
 	// starts from about the room.
 	onsetFrom = 6.0
 
+	// reverbJump is how far a second (or subsequent) clap must jump above the previous block in a single
+	// 10 ms step when clap 1's reverb tail has not yet decayed below onsetFrom.
+	reverbJump = 12.0
+
 	// clapDrop is how far under its own peak a clap has to fall within clapLongest blocks for it to have
 	// been short.
-	clapDrop    = 15.0
-	clapLongest = 12 // blocks: 120 ms
+	clapDrop    = 12.0
+	clapLongest = 20 // blocks: 200 ms (handles reverberant kitchens without accepting speech)
 
-	// twoApart is the gap between the ends of the two claps, in blocks: 150 to 700 ms, a deliberate double
+	// twoApart is the gap between the ends of the two claps, in blocks: 150 to 850 ms, a deliberate double
 	// clap and not one clap's echo or a round of applause.
 	twoApartMin = 15
-	twoApartMax = 70
+	twoApartMax = 85
 
-	// quietAfter is how long after the second clap nothing else clap-like may come, in blocks: 400 ms,
+	// quietAfter is how long after the second clap nothing else clap-like may come, in blocks: 350 ms,
 	// so applause and drumming are not taken for two claps.
-	quietAfter = 40
+	quietAfter = 35
 
 	// floorDown and floorUp are how much of the way to a block's level the room's level moves.
 	floorDown = 0.3
@@ -63,7 +67,7 @@ type limits struct {
 // (#373): louder over the room, brighter, and the two more alike, since a dropped thing's bounce is
 // quieter and shorter than the hit was, where two claps by one person match.
 var (
-	normal = limits{over: 18, bright: 0.5, alikeDB: 6, alikeBlocks: 4}
+	normal = limits{over: 18, bright: 0.5, alikeDB: 6, alikeBlocks: 6}
 	strict = limits{over: 24, bright: 0.8, alikeDB: 3, alikeBlocks: 2}
 )
 
@@ -102,6 +106,9 @@ type detector struct {
 	// heard is the double clap add last answered true for.
 	heard pair
 	next  pair
+
+	// trace, when set, logs clap candidate and rejection reasons for diagnostics.
+	trace func(kind string, db, prevDB, bright float64, blocks, apartMS int)
 }
 
 func newDetector(l limits) *detector { return &detector{limits: l, floor: leastFloor, inClap: -1} }
@@ -149,7 +156,8 @@ func (d *detector) add(b []int16) bool {
 	var ended *clap
 	switch {
 	case d.inClap < 0:
-		if over >= d.over && prevOver < onsetFrom && brightness >= d.bright {
+		sharp := prevOver < onsetFrom || (d.claps > 0 && over-prevOver >= reverbJump)
+		if over >= d.over && sharp && brightness >= d.bright {
 			d.inClap, d.peak, d.onsetBright = 0, over, brightness
 		}
 	default:
@@ -161,17 +169,21 @@ func (d *detector) add(b []int16) bool {
 			d.inClap = -1
 		case d.inClap > clapLongest:
 			// Loud for too long: not a clap. Whatever was counted is not a double clap either.
+			if d.trace != nil {
+				d.trace("too_long", d.peak, prevOver, d.onsetBright, d.inClap, d.sinceFirst*10)
+			}
 			d.inClap, d.claps = -1, 0
 		}
 	}
 
-	// The room's level, from blocks that are not a clap.
+	// The room's level, from blocks that are not a clap. Do not let clap 1's reverb tail inflate
+	// the floor before clap 2 arrives, or two physically identical claps look 6-10 dB apart.
 	if d.inClap < 0 && ended == nil {
-		step := floorUp
 		if rms < d.floor {
-			step = floorDown
+			d.floor = math.Max(d.floor+(rms-d.floor)*floorDown, leastFloor)
+		} else if d.claps == 0 {
+			d.floor = math.Max(d.floor+(rms-d.floor)*floorUp, leastFloor)
 		}
-		d.floor = math.Max(d.floor+(rms-d.floor)*step, leastFloor)
 	}
 
 	if d.claps > 0 {
@@ -182,7 +194,23 @@ func (d *detector) add(b []int16) bool {
 		case d.claps == 1 && d.sinceFirst >= twoApartMin && d.sinceFirst <= twoApartMax && d.alike(d.first, *ended):
 			d.claps, d.quiet = 2, 0
 			d.next = pair{first: d.first, second: *ended, apart: d.sinceFirst}
+			if d.trace != nil {
+				d.trace("pair_pending", ended.peak, d.first.peak, ended.bright, ended.blocks, d.sinceFirst*10)
+			}
 		default:
+			if d.trace != nil {
+				if d.claps == 1 {
+					reason := "unlike"
+					if d.sinceFirst < twoApartMin {
+						reason = "too_close"
+					} else if d.sinceFirst > twoApartMax {
+						reason = "too_far"
+					}
+					d.trace(reason, ended.peak, d.first.peak, ended.bright, ended.blocks, d.sinceFirst*10)
+				} else {
+					d.trace("first", ended.peak, prevOver, ended.bright, ended.blocks, 0)
+				}
+			}
 			// The first, a third, one too late, too soon or unlike the first: start again from this one.
 			d.claps, d.sinceFirst, d.first = 1, 0, *ended
 		}
@@ -193,6 +221,9 @@ func (d *detector) add(b []int16) bool {
 	}
 	if d.claps == 2 {
 		if d.inClap >= 0 {
+			if d.trace != nil {
+				d.trace("third_clap", over, prevOver, brightness, d.quiet, d.next.apart*10)
+			}
 			d.claps = 0 // something clap-like right after: applause, not a double clap
 			return false
 		}

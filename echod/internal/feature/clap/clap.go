@@ -240,6 +240,10 @@ func sounding(refs [][]int16) bool {
 // listen takes the microphones' frames a block at a time until the switch goes off or ctx ends.
 func (c *Clap) listen(ctx context.Context, frames <-chan []int16) {
 	d := newDetector(c.currentLimits())
+	d.trace = func(kind string, db, prevDB, bright float64, blocks, apartMS int) {
+		slog.Info("clap trace", "kind", kind, "db", math.Round(db*10)/10, "prev_db", math.Round(prevDB*10)/10,
+			"bright", math.Round(bright*100)/100, "blocks", blocks, "apart_ms", apartMS)
+	}
 	pending := make([]int16, 0, block*4)
 	n := 0
 	var quietFrom time.Time // when the device last said it was busy, plus busyAfter

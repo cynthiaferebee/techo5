@@ -172,3 +172,66 @@ func TestADoubleClapKeepsWhatItMeasured(t *testing.T) {
 		t.Errorf("%d blocks apart, want %d to %d", p.apart, twoApartMin, twoApartMax)
 	}
 }
+
+// TestReverberantKitchenDoubleClap simulates a hard-surfaced kitchen (RT60 ~0.6 s) where a loud
+// +53 dB clap leaves a reverb tail still +15-25 dB over the room floor when the second clap lands
+// 200-400 ms later. Stock onsetFrom (<6 dB) rejected all of these; reverbJump must hear them while
+// still rejecting three claps in the same reverb.
+func TestReverberantKitchenDoubleClap(t *testing.T) {
+	runReverb := func(gaps []int, rt60Blocks float64) int {
+		r := rand.New(rand.NewPCG(42, 99))
+		d := newDetector(normal)
+		for range 100 {
+			d.add(room(r))
+		}
+		// Build a block sequence with exponential reverb decay from each clap (+53 dB over room ~60 -> amp ~25000).
+		clapStarts := []int{0}
+		pos := 0
+		for _, g := range gaps {
+			pos += g
+			clapStarts = append(clapStarts, pos)
+		}
+		total := pos + 100
+		heard := 0
+		env := 0.0
+		decay := math.Pow(10, -3.0/rt60Blocks) // -60 dB over rt60Blocks
+		clapIdx := 0
+		for blk := range total {
+			env *= decay
+			if clapIdx < len(clapStarts) && blk == clapStarts[clapIdx] {
+				env = 25000.0
+				clapIdx++
+			}
+			b := room(r)
+			if env > 1.0 {
+				a := int(env)
+				if a > 30000 {
+					a = 30000
+				}
+				tail := loud(r, a)
+				for i := range b {
+					v := int(b[i]) + int(tail[i])
+					if v > 32767 {
+						v = 32767
+					} else if v < -32768 {
+						v = -32768
+					}
+					b[i] = int16(v)
+				}
+			}
+			if d.add(b) {
+				heard++
+			}
+		}
+		return heard
+	}
+
+	for _, gap := range []int{18, 25, 35, 50, 75} {
+		if n := runReverb([]int{gap}, 60.0); n != 1 {
+			t.Errorf("reverberant double clap at %dms apart: heard %d, want 1", gap*10, n)
+		}
+	}
+	if n := runReverb([]int{25, 25}, 60.0); n != 0 {
+		t.Errorf("reverberant triple clap (250ms, 250ms): heard %d, want 0", n)
+	}
+}
