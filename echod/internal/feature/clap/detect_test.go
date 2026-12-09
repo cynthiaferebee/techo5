@@ -268,3 +268,124 @@ func TestClatterTailDoesNotTrigger(t *testing.T) {
 		t.Errorf("double clap after unlike noise heard %d, want 1", n)
 	}
 }
+
+// Walking into a quiet bedroom can briefly elevate d.floor before clap 1; freezing d.floor in both
+// directions while waiting for clap 2 keeps physically identical claps from diverging by 6-9 dB
+// and failing alike() as "unlike".
+func TestElevatedPreClapFloorDoesNotCauseUnlike(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		lim  limits
+	}{
+		{"normal", normal},
+		{"strict", strict},
+	} {
+		for _, gap := range []int{24, 62} {
+			r := rand.New(rand.NewPCG(11, 22))
+			d := newDetector(tc.lim)
+			// Establish elevated pre-clap room level (e.g., footsteps/rustle), floor ~12-15 RMS.
+			for range 200 {
+				d.add(loud(r, 25))
+			}
+			floorBefore := d.floor
+			if floorBefore < 10 {
+				t.Fatalf("expected elevated pre-clap floor >= 10, got %.2f", floorBefore)
+			}
+			// Clap 1, quiet gap (RMS ~4, well below floorBefore), Clap 2, trailing quiet.
+			heard := 0
+			quietBlock := func() []int16 { return loud(r, 6) }
+			clapBlock := func() []int16 { return loud(r, 3000) }
+			for range 2 {
+				if d.add(clapBlock()) {
+					heard++
+				}
+			}
+			for range gap {
+				if d.add(quietBlock()) {
+					heard++
+				}
+			}
+			for range 2 {
+				if d.add(clapBlock()) {
+					heard++
+				}
+			}
+			for range 60 {
+				if d.add(quietBlock()) {
+					heard++
+				}
+			}
+			if heard != 1 {
+				t.Errorf("%s elevated-floor double clap (%dms gap): heard %d, want 1", tc.name, gap*10, heard)
+			}
+			if diff := math.Abs(d.heard.first.peak - d.heard.second.peak); diff > 2.0 {
+				t.Errorf("%s elevated-floor peak drift %.1f dB (first=%.1f second=%.1f), want <= 2.0 dB",
+					tc.name, diff, d.heard.first.peak, d.heard.second.peak)
+			}
+			// After the double clap completes, floor must resume tracking down to the quiet room.
+			if d.floor >= floorBefore*0.6 {
+				t.Errorf("%s floor did not resume decaying after clap finished: before=%.2f after=%.2f",
+					tc.name, floorBefore, d.floor)
+			}
+		}
+	}
+}
+
+// A short bedroom clap that starts in the last 1-4 ms of a 10 ms block lifts that block above
+// onsetFrom (+6 dB) without crossing d.over (+24 dB). Checking the previous block's quiet first
+// half catches the main peak on the next block while still rejecting full-block rising starts.
+func TestBoundarySplitClapOnset(t *testing.T) {
+	makeSplitBlock := func(r *rand.Rand, quietSamples, edgeAmp int) []int16 {
+		b := room(r)
+		edge := loud(r, edgeAmp)
+		for i := quietSamples; i < block; i++ {
+			b[i] = edge[i]
+		}
+		return b
+	}
+
+	for _, tc := range []struct {
+		name string
+		lim  limits
+	}{
+		{"normal", normal},
+		{"strict", strict},
+	} {
+		for _, mode := range []string{"clap1_split", "clap2_split", "both_split"} {
+			for _, quietSamples := range []int{100, 120, 140, 152} {
+				r := rand.New(rand.NewPCG(33, 44))
+				d := newDetector(tc.lim)
+				for range 100 {
+					d.add(room(r))
+				}
+				heard := 0
+				send := func(b []int16) {
+					if d.add(b) {
+						heard++
+					}
+				}
+				// Edge amplitude 800 over 8-60 samples lifts whole block ~10-20 dB (< Strict 24 dB)
+				// while leaving the first half (0..79) at quiet room level.
+				if mode == "clap1_split" || mode == "both_split" {
+					send(makeSplitBlock(r, quietSamples, 800))
+				}
+				send(loud(r, 6000))
+				send(loud(r, 6000))
+				for range 30 {
+					send(room(r))
+				}
+				if mode == "clap2_split" || mode == "both_split" {
+					send(makeSplitBlock(r, quietSamples, 800))
+				}
+				send(loud(r, 6000))
+				send(loud(r, 6000))
+				for range 60 {
+					send(room(r))
+				}
+				if heard != 1 {
+					t.Errorf("%s %s (quietSamples=%d): heard %d, want 1", tc.name, mode, quietSamples, heard)
+				}
+			}
+		}
+	}
+}

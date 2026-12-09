@@ -88,9 +88,10 @@ type pair struct {
 type detector struct {
 	limits
 
-	floor    float64 // the room's level, as RMS
-	prevOver float64 // how far over the room the block before was, in dB
-	blocks   int
+	floor        float64 // the room's level, as RMS
+	prevOver     float64 // how far over the room the block before was, in dB
+	prevHeadOver float64 // how far over the room the first half of the block before was, in dB
+	blocks       int
 
 	// The clap being heard: blocks since it started (-1 for none), its peak and how bright it started.
 	inClap      int
@@ -114,30 +115,43 @@ type detector struct {
 
 func newDetector(l limits) *detector { return &detector{limits: l, floor: leastFloor, inClap: -1} }
 
-// measure is a block's RMS and how bright it is.
-// The block's mean is taken out first: the microphones carry a small DC offset, which would otherwise
-// count as loudness.
-func measure(b []int16) (rms, brightness float64) {
-	var mean float64
-	for _, v := range b {
-		mean += float64(v)
+// measure is a block's RMS, how bright it is, and the RMS of its first half (with each mean taken out
+// separately so a loud spike in the second half cannot skew the first half's baseline).
+func measure(b []int16) (rms, brightness, headRMS float64) {
+	half := len(b) / 2
+	var mean, headMean float64
+	for i, v := range b {
+		x := float64(v)
+		mean += x
+		if i < half {
+			headMean += x
+		}
 	}
 	mean /= float64(len(b))
-	var sum, diff float64
+	if half > 0 {
+		headMean /= float64(half)
+	}
+	var sum, headSum, diff float64
 	prev := float64(b[0])
-	for _, v := range b {
+	for i, v := range b {
 		x := float64(v)
 		sum += (x - mean) * (x - mean)
+		if i < half {
+			headSum += (x - headMean) * (x - headMean)
+		}
 		d := x - prev
 		diff += d * d
 		prev = x
 	}
 	n := float64(len(b))
 	rms = math.Sqrt(sum / n)
+	if half > 0 {
+		headRMS = math.Sqrt(headSum / float64(half))
+	}
 	if rms > 0 {
 		brightness = math.Sqrt(diff/n) / rms
 	}
-	return rms, brightness
+	return rms, brightness, headRMS
 }
 
 // add takes one block of samples and answers whether it ends a double clap.
@@ -145,19 +159,28 @@ func (d *detector) add(b []int16) bool {
 	if len(b) == 0 {
 		return false
 	}
-	rms, brightness := measure(b)
+	rms, brightness, headRMS := measure(b)
 	if d.blocks == 0 {
 		d.floor = math.Max(rms, leastFloor) // the room as first heard, rather than learned up to from nothing
 	}
 	d.blocks++
 	over := 20 * math.Log10(math.Max(rms, 1)/d.floor)
+	headOver := 20 * math.Log10(math.Max(headRMS, 1)/d.floor)
 	prevOver := d.prevOver
+	prevHeadOver := d.prevHeadOver
 	d.prevOver = over
+	d.prevHeadOver = headOver
 
 	var ended *clap
 	switch {
 	case d.inClap < 0:
-		sharp := prevOver < onsetFrom || ((d.claps > 0 || d.cooldown > 0) && over-prevOver >= reverbJump)
+		// A sharp start comes from room level on the previous block, or—when a clap straddles a 10 ms
+		// block boundary—from room level in the first half of the previous block rising into this one.
+		// After clap 1 (or during clatter cooldown), also allow a sharp jump over a reverb tail.
+		splitStart := prevHeadOver < onsetFrom && over > prevOver
+		reverbStart := (d.claps > 0 || d.cooldown > 0) &&
+			(over-prevOver >= reverbJump || (over > prevOver && over-prevHeadOver >= reverbJump))
+		sharp := prevOver < onsetFrom || splitStart || reverbStart
 		if over >= d.over && sharp && brightness >= d.bright {
 			d.inClap, d.peak, d.onsetBright = 0, over, brightness
 		}
@@ -177,16 +200,19 @@ func (d *detector) add(b []int16) bool {
 		}
 	}
 
-	// The room's level, from blocks that are not a clap. Do not let clap 1's reverb tail inflate
-	// the floor before clap 2 arrives, or two physically identical claps look 6-10 dB apart.
+	// The room's level, from blocks that are not a clap. Freeze d.floor in both directions while
+	// waiting for clap 2 or trailing quiet so neither a decaying pre-clap floor nor clap 1's reverb
+	// tail shifts clap 2's relative dB and causes a false unlike rejection.
 	if d.inClap < 0 && ended == nil {
 		if d.cooldown > 0 {
 			d.cooldown--
 		}
-		if rms < d.floor {
-			d.floor = math.Max(d.floor+(rms-d.floor)*floorDown, leastFloor)
-		} else if d.claps == 0 {
-			d.floor = math.Max(d.floor+(rms-d.floor)*floorUp, leastFloor)
+		if d.claps == 0 {
+			if rms < d.floor {
+				d.floor = math.Max(d.floor+(rms-d.floor)*floorDown, leastFloor)
+			} else {
+				d.floor = math.Max(d.floor+(rms-d.floor)*floorUp, leastFloor)
+			}
 		}
 	}
 
