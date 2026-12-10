@@ -33,6 +33,48 @@ func struck(n, a int) []int16 {
 	return b
 }
 
+// ping is a tonal resonant ceramic/glass/metal clink at f1+f2 Hz: bright enough (~1.1) to pass a pure
+// brightness threshold, but spectrally narrow (low SFM).
+func ping(n, a int, f1, f2 float64) []int16 {
+	b := make([]int16, block)
+	for i := range b {
+		t := float64(n*block+i) / 16000.0
+		v := 0.5*math.Sin(2*math.Pi*f1*t) + 0.5*math.Sin(2*math.Pi*f2*t)
+		b[i] = int16(float64(a) * v)
+	}
+	return b
+}
+
+// highClink is an ultra-high-frequency metallic/cutlery clink (high-passed white noise -> bright ~1.8).
+func highClink(r *rand.Rand, a int) []int16 {
+	b := make([]int16, block)
+	prev := 0.0
+	for i := range b {
+		x := float64(r.IntN(2*a+1) - a)
+		hp := 0.5 * (x - prev)
+		prev = x
+		if hp > 32767 {
+			hp = 32767
+		} else if hp < -32768 {
+			hp = -32768
+		}
+		b[i] = int16(hp)
+	}
+	return b
+}
+
+// warmClap is lower-brightness broadband noise (1-pole low-pass -> bright ~0.95, still flat broadband).
+func warmClap(r *rand.Rand, a int) []int16 {
+	b := make([]int16, block)
+	y := 0.0
+	for i := range b {
+		x := float64(r.IntN(2*a+1) - a)
+		y = 0.55*y + 0.45*x
+		b[i] = int16(y)
+	}
+	return b
+}
+
 func loud(r *rand.Rand, a int) []int16 {
 	b := make([]int16, block)
 	for i := range b {
@@ -69,6 +111,12 @@ func runWith(l limits, script string) (int, *detector) {
 			b = thud(i, 8000)
 		case 'r':
 			b = loud(r, 250)
+		case 'w':
+			b = warmClap(r, 11000)
+		case 'h':
+			b = highClink(r, 9000)
+		case 'p':
+			b = ping(i, 6000, 2600, 3400)
 		}
 		if d.add(b) {
 			n++
@@ -158,7 +206,7 @@ func TestStrictLeavesOutADeskButNotAClap(t *testing.T) {
 	}
 }
 
-// What the two claps measured goes with the event: how loud, how bright, and how far apart.
+// What the two claps measured goes with the event: how loud, how bright, SFM, and how far apart.
 func TestADoubleClapKeepsWhatItMeasured(t *testing.T) {
 	_, d := runWith(normal, "xx"+repeat(".", 30)+"xx"+repeat(".", 60))
 	p := d.heard
@@ -167,6 +215,9 @@ func TestADoubleClapKeepsWhatItMeasured(t *testing.T) {
 	}
 	if p.first.bright < 1 || p.second.bright < 1 {
 		t.Errorf("brightness %.2f and %.2f, want white noise's (about 1.4)", p.first.bright, p.second.bright)
+	}
+	if p.first.sfm < 0.3 || p.second.sfm < 0.3 {
+		t.Errorf("sfm %.2f and %.2f, want broadband noise's (>=0.3)", p.first.sfm, p.second.sfm)
 	}
 	if p.apart < twoApartMin || p.apart > twoApartMax {
 		t.Errorf("%d blocks apart, want %d to %d", p.apart, twoApartMin, twoApartMax)
@@ -242,14 +293,16 @@ func TestReverberantKitchenDoubleClap(t *testing.T) {
 	}
 }
 
-// Continuous applause or kitchen clatter must not trigger a double clap on its final two hits,
-// while a deliberate double clap after a brief quiet pause (or after one unlike sound) still fires.
+// Continuous applause or kitchen clatter must not trigger a double clap on its final two hits
+// (even across a 600ms pause in clatter, as seen at 2026-12-10 07:11), while a deliberate double clap
+// after a full 1.5s quiet cooldown (or after one isolated unlike sound) still fires.
 func TestClatterTailDoesNotTrigger(t *testing.T) {
 	for name, script := range map[string]string{
-		"four claps":              repeat("xx"+repeat(".", 25), 4) + repeat(".", 80),
-		"six claps applause":      repeat("xx"+repeat(".", 25), 6) + repeat(".", 80),
-		"rapid bounce then clap":  "xx" + repeat(".", 8) + "xx" + repeat(".", 22) + "xx" + repeat(".", 80),
-		"long sound then clatter": repeat("x", 25) + repeat(".", 15) + "xx" + repeat(".", 25) + "xx" + repeat(".", 80),
+		"four claps":                repeat("xx"+repeat(".", 25), 4) + repeat(".", 80),
+		"six claps applause":        repeat("xx"+repeat(".", 25), 6) + repeat(".", 80),
+		"rapid bounce then clap":    "xx" + repeat(".", 8) + "xx" + repeat(".", 22) + "xx" + repeat(".", 80),
+		"long sound then clatter":   repeat("x", 25) + repeat(".", 15) + "xx" + repeat(".", 25) + "xx" + repeat(".", 80),
+		"clatter + 600ms + 2 hits":  repeat("xx"+repeat(".", 25), 4) + repeat(".", 60) + "xx" + repeat(".", 45) + "xx" + repeat(".", 80),
 	} {
 		for _, lim := range []limits{normal, strict} {
 			if n, _ := runWith(lim, script); n != 0 {
@@ -257,15 +310,49 @@ func TestClatterTailDoesNotTrigger(t *testing.T) {
 			}
 		}
 	}
-	// After clatter stops and 500ms of quiet passes, a deliberate double clap still fires.
-	afterQuiet := repeat("xx"+repeat(".", 25), 4) + repeat(".", 50) + "xx" + repeat(".", 25) + "xx" + repeat(".", 60)
+	// After clatter stops and 1.6s of quiet passes, a deliberate double clap still fires.
+	afterQuiet := repeat("xx"+repeat(".", 25), 4) + repeat(".", 160) + "xx" + repeat(".", 25) + "xx" + repeat(".", 60)
 	if n, _ := runWith(strict, afterQuiet); n != 1 {
-		t.Errorf("double clap after clatter + 500ms quiet heard %d, want 1", n)
+		t.Errorf("double clap after clatter + 1.6s quiet heard %d, want 1", n)
 	}
 	// A single quieter sound followed 300ms later by a loud deliberate double clap still fires.
 	afterUnlike := "qq" + repeat(".", 30) + "xx" + repeat(".", 25) + "xx" + repeat(".", 60)
 	if n, _ := runWith(normal, afterUnlike); n != 1 {
 		t.Errorf("double clap after unlike noise heard %d, want 1", n)
+	}
+}
+
+// Chained dissimilar kitchen impacts (3+ unlike sounds in rapid succession) enter clatter cooldown so a
+// coincidental matching pair right afterward does not false-trigger.
+func TestChainedUnlikeClatterEntersCooldown(t *testing.T) {
+	// 3 unlike hits: q (soft), x (loud), q (soft) -> 2 consecutive unlikes -> enters 1.5s cooldown;
+	// trailing matching xx..xx 500ms later must be suppressed.
+	script := "qq" + repeat(".", 25) + "xx" + repeat(".", 25) + "qq" + repeat(".", 50) + "xx" + repeat(".", 25) + "xx" + repeat(".", 60)
+	for _, lim := range []limits{normal, strict} {
+		if n, _ := runWith(lim, script); n != 0 {
+			t.Errorf("chained unlike clatter heard %d double claps, want 0", n)
+		}
+	}
+}
+
+// Strict rejects kitchen-specific false positives that share peak/timing with claps:
+// ultra-high-frequency metallic/cutlery clinks, tonal resonant dish/glass pings, mismatched brightness pairs,
+// and overly long 150ms bangs.
+func TestStrictRejectsKitchenNonClaps(t *testing.T) {
+	gap := repeat(".", 30)
+	for name, script := range map[string]string{
+		"high-freq cutlery clink (bright > 1.65)": "hh" + gap + "hh" + repeat(".", 60),
+		"tonal resonant dish ping (low SFM)":      "pp" + gap + "pp" + repeat(".", 60),
+		"mismatched brightness (warm vs white)":   "ww" + gap + "xx" + repeat(".", 60),
+		"long 150ms bang":                         repeat("x", 15) + gap + repeat("x", 15) + repeat(".", 60),
+	} {
+		if n, _ := runWith(strict, script); n != 0 {
+			t.Errorf("Strict %s: heard %d double claps, want 0", name, n)
+		}
+	}
+	// Verify two matching warm broadband claps still pass Strict (no over-rejection of real claps).
+	if n, _ := runWith(strict, "ww"+gap+"ww"+repeat(".", 60)); n != 1 {
+		t.Errorf("Strict two matching warm broadband claps: heard %d, want 1", n)
 	}
 }
 

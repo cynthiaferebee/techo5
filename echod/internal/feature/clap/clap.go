@@ -2,7 +2,7 @@
 // something, on two claps in the room, the way the palm over the camera already does on a Show
 // (feature/presence). It works on every device, the Dot included, since it is the microphones that hear it.
 //
-// Off unless somebody turns it on. Nothing is kept and nothing is sent but the event: the microphones are
+// Off unless somebody turns it on. Nothing leaves the device except the gesture event: the microphones are
 // read on the device, as the wake word engine already reads them. It does not listen while the device makes
 // a sound of its own, is in a request or a call, or plays music, since then what it hears is mostly that.
 //
@@ -12,9 +12,15 @@ package clap
 
 import (
 	"context"
+	"encoding/binary"
+	"fmt"
 	"log/slog"
 	"math"
+	"os"
+	"path/filepath"
+	"sort"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -30,6 +36,7 @@ import (
 	"github.com/HuskerMinion/techo5/echod/internal/feature/voice"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/mic"
 	"github.com/HuskerMinion/techo5/echod/internal/hardware/speaker"
+	"github.com/HuskerMinion/techo5/echod/internal/lib/audio"
 )
 
 func init() {
@@ -53,14 +60,92 @@ const (
 	busyAfter = 250 * time.Millisecond
 )
 
+// clipSamples is 2.5 seconds of 16 kHz mono audio kept in a RAM ring buffer for diagnostic WAV dumps
+// in /tmp/clap-clips (tmpfs, auto-pruned to clipKeep files) whenever a double_clap event fires.
+const (
+	clipSamples = 16000 * 5 / 2
+	clipKeep    = 10
+)
+
+type ringBuf struct {
+	buf  [clipSamples]int16
+	pos  int
+	full bool
+}
+
+func (r *ringBuf) write(b []int16) {
+	for _, v := range b {
+		r.buf[r.pos] = v
+		r.pos++
+		if r.pos >= len(r.buf) {
+			r.pos = 0
+			r.full = true
+		}
+	}
+}
+
+func (r *ringBuf) snapshotPCM() []byte {
+	n := r.pos
+	start := 0
+	if r.full {
+		n = len(r.buf)
+		start = r.pos
+	}
+	pcm := make([]byte, n*2)
+	for i := 0; i < n; i++ {
+		idx := (start + i) % len(r.buf)
+		binary.LittleEndian.PutUint16(pcm[i*2:], uint16(r.buf[idx]))
+	}
+	return pcm
+}
+
+func saveClip(dir string, pcm []byte, p pair) {
+	if dir == "" || len(pcm) == 0 {
+		return
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		slog.Warn("clap clip dir failed", "err", err)
+		return
+	}
+	apartMS := p.apart * block * 1000 / 16000
+	name := fmt.Sprintf("clap-%s-db%.0f-b%.2f-sfm%.2f-%dms.wav",
+		time.Now().Format("20060102-150405"),
+		math.Min(p.first.peak, p.second.peak),
+		p.first.bright,
+		math.Min(p.first.sfm, p.second.sfm),
+		apartMS,
+	)
+	path := filepath.Join(dir, name)
+	if err := audio.WriteWAV(path, pcm, 16000, 1); err != nil {
+		slog.Warn("clap clip write failed", "path", path, "err", err)
+		return
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	var wavs []string
+	for _, e := range entries {
+		if !e.IsDir() && strings.HasSuffix(e.Name(), ".wav") {
+			wavs = append(wavs, e.Name())
+		}
+	}
+	sort.Strings(wavs)
+	for len(wavs) > clipKeep {
+		_ = os.Remove(filepath.Join(dir, wavs[0]))
+		wavs = wavs[1:]
+	}
+}
+
 // Clap is the switch, how strict it is, and the listening behind them.
 type Clap struct {
 	on    *esphome.Switch
 	sense *esphome.Select
 
 	// busy and heard are the device; replaced in tests.
-	busy  func() bool
-	heard func(pair)
+	busy    func() bool
+	heard   func(pair)
+	clipDir string
 
 	mu      sync.Mutex
 	enabled bool
@@ -78,7 +163,10 @@ var (
 
 // Get is the one.
 func Get() *Clap {
-	once.Do(func() { shared = build() })
+	once.Do(func() {
+		shared = build()
+		shared.clipDir = "/tmp/clap-clips"
+	})
 	return shared
 }
 
@@ -162,12 +250,13 @@ func busy() bool {
 }
 
 // fire tells Home Assistant, with what the two claps measured, so an automation can leave out what it
-// learns is not a clap in its room: how far over the room each peaked, in dB, how bright each started
-// (the bright limit: Normal takes 0.5, Strict 0.8), and the time between them.
+// learns is not a clap in its room: how far over the room each peaked, in dB, how bright each started,
+// spectral flatness (SFM) at onset, and the time between them.
 func fire(p pair) {
 	apartMS := p.apart * block * 1000 / 16000 // between the two claps' ends
 	slog.Info("clap gesture: a double clap", "first_db", p.first.peak, "second_db", p.second.peak,
-		"first_bright", p.first.bright, "second_bright", p.second.bright, "apart_ms", apartMS)
+		"first_bright", p.first.bright, "second_bright", p.second.bright,
+		"first_sfm", p.first.sfm, "second_sfm", p.second.sfm, "apart_ms", apartMS)
 	component.Fire.Emit(component.Event{Name: GestureEvent, Data: map[string]string{
 		"gesture":           "double_clap",
 		"device":            config.Get().Device.Name,
@@ -175,6 +264,8 @@ func fire(p pair) {
 		"second_db":         strconv.FormatFloat(p.second.peak, 'f', 1, 64),
 		"first_brightness":  strconv.FormatFloat(p.first.bright, 'f', 2, 64),
 		"second_brightness": strconv.FormatFloat(p.second.bright, 'f', 2, 64),
+		"first_sfm":         strconv.FormatFloat(p.first.sfm, 'f', 2, 64),
+		"second_sfm":        strconv.FormatFloat(p.second.sfm, 'f', 2, 64),
 		"apart_ms":          strconv.Itoa(apartMS),
 	}})
 }
@@ -240,10 +331,11 @@ func sounding(refs [][]int16) bool {
 // listen takes the microphones' frames a block at a time until the switch goes off or ctx ends.
 func (c *Clap) listen(ctx context.Context, frames <-chan []int16) {
 	d := newDetector(c.currentLimits())
-	d.trace = func(kind string, db, prevDB, bright float64, blocks, apartMS int) {
+	d.trace = func(kind string, db, prevDB, bright, sfm float64, blocks, apartMS int) {
 		slog.Info("clap trace", "kind", kind, "db", math.Round(db*10)/10, "prev_db", math.Round(prevDB*10)/10,
-			"bright", math.Round(bright*100)/100, "blocks", blocks, "apart_ms", apartMS)
+			"bright", math.Round(bright*100)/100, "sfm", math.Round(sfm*100)/100, "blocks", blocks, "apart_ms", apartMS)
 	}
+	var ring ringBuf
 	pending := make([]int16, 0, block*4)
 	n := 0
 	var quietFrom time.Time // when the device last said it was busy, plus busyAfter
@@ -264,6 +356,7 @@ func (c *Clap) listen(ctx context.Context, frames <-chan []int16) {
 			for len(pending)-used >= block {
 				b := pending[used : used+block]
 				used += block
+				ring.write(b)
 				if n%busyEvery == 0 && c.busy() {
 					quietFrom = time.Now().Add(busyAfter)
 				}
@@ -279,6 +372,11 @@ func (c *Clap) listen(ctx context.Context, frames <-chan []int16) {
 				}
 				d.limits = c.currentLimits()
 				if d.add(b) && c.isOn() {
+					if c.clipDir != "" {
+						pcm := ring.snapshotPCM()
+						p := d.heard
+						go saveClip(c.clipDir, pcm, p)
+					}
 					c.heard(d.heard)
 				}
 			}
