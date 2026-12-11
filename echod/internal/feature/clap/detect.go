@@ -96,14 +96,22 @@ type limits struct {
 
 	// maxBlocks is the maximum clap duration in 10 ms blocks before it is rejected as too_long.
 	maxBlocks int
+
+	// cooldownBlocks is how many quiet blocks must follow applause, rapid bounces, long bangs, or
+	// (when clatterUnlike is set) chained unlike impacts before a new double clap may start.
+	// Defaults to quietAfter (450 ms) when <= 0.
+	cooldownBlocks int
+	clatterUnlike  bool
 }
 
-// normal is the default (bedroom / dry rooms). strict is for reverberant kitchens and hard desks (#373):
-// louder over the room, broadband (bounded brightness + spectral flatness), shorter max duration, and the
-// two claps closely matched in peak, duration, and brightness.
+// normal is the default (bedroom / dry rooms): allows natural 6-9 dB direct-path clap variance and uses
+// a short quietAfter (450 ms) cooldown without chained-unlike lockouts so retries never stall.
+// strict is for reverberant kitchens and hard desks (#373): louder over the room, broadband (bounded
+// brightness + spectral flatness), shorter max duration, 1.5 s clatter cooldown (including chained
+// unlike impacts), and the two claps closely matched in peak, duration, and brightness.
 var (
-	normal = limits{over: 18, bright: 0.5, alikeDB: 6, alikeBlocks: 6, maxBlocks: 20}
-	strict = limits{over: 24, bright: 0.78, maxBright: 1.65, minSFM: 0.12, alikeDB: 3, alikeBlocks: 2, alikeBright: 0.30, maxBlocks: 13}
+	normal = limits{over: 18, bright: 0.5, alikeDB: 10, alikeBlocks: 6, maxBlocks: 20, cooldownBlocks: quietAfter}
+	strict = limits{over: 24, bright: 0.78, maxBright: 1.65, minSFM: 0.12, alikeDB: 3, alikeBlocks: 2, alikeBright: 0.30, maxBlocks: 13, cooldownBlocks: clatterCooldown, clatterUnlike: true}
 )
 
 // clap is one heard: peak over the room, length in blocks, onset brightness, and onset spectral flatness.
@@ -154,6 +162,13 @@ type detector struct {
 }
 
 func newDetector(l limits) *detector { return &detector{limits: l, floor: leastFloor, inClap: -1} }
+
+func (d *detector) cooldownLen() int {
+	if d.cooldownBlocks > 0 {
+		return d.cooldownBlocks
+	}
+	return quietAfter
+}
 
 // measure is a block's RMS, how bright it is, and the RMS of its first half (with each mean taken out
 // separately so a loud spike in the second half cannot skew the first half's baseline).
@@ -283,7 +298,7 @@ func (d *detector) add(b []int16) bool {
 		} else if over >= d.over && sharp && d.maxBright > 0 && brightness > d.maxBright {
 			// High-frequency metallic/ceramic clink during clatter still refreshes cooldown.
 			if d.cooldown > 0 {
-				d.cooldown = clatterCooldown
+				d.cooldown = d.cooldownLen()
 			}
 		}
 	default:
@@ -298,7 +313,7 @@ func (d *detector) add(b []int16) bool {
 			if d.trace != nil {
 				d.trace("too_long", d.peak, prevOver, d.onsetBright, d.onsetSFM, d.inClap, d.sinceFirst*10)
 			}
-			d.inClap, d.claps, d.unlikeStreak, d.cooldown = -1, 0, 0, clatterCooldown
+			d.inClap, d.claps, d.unlikeStreak, d.cooldown = -1, 0, 0, d.cooldownLen()
 		}
 	}
 
@@ -326,7 +341,7 @@ func (d *detector) add(b []int16) bool {
 			if d.trace != nil {
 				d.trace("cooldown", ended.peak, prevOver, ended.bright, ended.sfm, ended.blocks, d.cooldown*10)
 			}
-			d.cooldown, d.claps, d.unlikeStreak = clatterCooldown, 0, 0
+			d.cooldown, d.claps, d.unlikeStreak = d.cooldownLen(), 0, 0
 			return false
 		}
 		switch {
@@ -341,17 +356,20 @@ func (d *detector) add(b []int16) bool {
 			if d.trace != nil {
 				d.trace("too_close", ended.peak, d.first.peak, ended.bright, ended.sfm, ended.blocks, d.sinceFirst*10)
 			}
-			d.claps, d.unlikeStreak, d.cooldown = 0, 0, clatterCooldown
+			d.claps, d.unlikeStreak, d.cooldown = 0, 0, d.cooldownLen()
 		case d.claps == 1 && d.sinceFirst <= twoApartMax:
-			// Dissimilar impact inside the pair window. One isolated unlike hit before a real double clap
-			// still promotes; 2+ consecutive unlike hits (3+ dissimilar impacts) indicate kitchen clatter.
-			d.unlikeStreak++
-			if d.unlikeStreak >= 2 {
-				if d.trace != nil {
-					d.trace("clatter_unlike", ended.peak, d.first.peak, ended.bright, ended.sfm, ended.blocks, d.sinceFirst*10)
+			// Dissimilar impact inside the pair window. In Strict (kitchen) mode, 2+ consecutive unlike hits
+			// (3+ dissimilar impacts) indicate kitchen clatter and enter clatterCooldown. In Normal (bedroom)
+			// mode, promote the impact so human retries are never trapped in a cooldown loop.
+			if d.clatterUnlike {
+				d.unlikeStreak++
+				if d.unlikeStreak >= 2 {
+					if d.trace != nil {
+						d.trace("clatter_unlike", ended.peak, d.first.peak, ended.bright, ended.sfm, ended.blocks, d.sinceFirst*10)
+					}
+					d.claps, d.unlikeStreak, d.cooldown = 0, 0, d.cooldownLen()
+					return false
 				}
-				d.claps, d.unlikeStreak, d.cooldown = 0, 0, clatterCooldown
-				return false
 			}
 			if d.trace != nil {
 				d.trace("unlike", ended.peak, d.first.peak, ended.bright, ended.sfm, ended.blocks, d.sinceFirst*10)
@@ -378,7 +396,7 @@ func (d *detector) add(b []int16) bool {
 			if d.trace != nil {
 				d.trace("third_clap", over, prevOver, brightness, d.onsetSFM, d.quiet, d.next.apart*10)
 			}
-			d.claps, d.unlikeStreak, d.cooldown = 0, 0, clatterCooldown
+			d.claps, d.unlikeStreak, d.cooldown = 0, 0, d.cooldownLen()
 			return false
 		}
 		d.quiet++

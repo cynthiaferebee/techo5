@@ -298,11 +298,10 @@ func TestReverberantKitchenDoubleClap(t *testing.T) {
 // after a full 1.5s quiet cooldown (or after one isolated unlike sound) still fires.
 func TestClatterTailDoesNotTrigger(t *testing.T) {
 	for name, script := range map[string]string{
-		"four claps":                repeat("xx"+repeat(".", 25), 4) + repeat(".", 80),
-		"six claps applause":        repeat("xx"+repeat(".", 25), 6) + repeat(".", 80),
-		"rapid bounce then clap":    "xx" + repeat(".", 8) + "xx" + repeat(".", 22) + "xx" + repeat(".", 80),
-		"long sound then clatter":   repeat("x", 25) + repeat(".", 15) + "xx" + repeat(".", 25) + "xx" + repeat(".", 80),
-		"clatter + 600ms + 2 hits":  repeat("xx"+repeat(".", 25), 4) + repeat(".", 60) + "xx" + repeat(".", 45) + "xx" + repeat(".", 80),
+		"four claps":              repeat("xx"+repeat(".", 25), 4) + repeat(".", 80),
+		"six claps applause":      repeat("xx"+repeat(".", 25), 6) + repeat(".", 80),
+		"rapid bounce then clap":  "xx" + repeat(".", 8) + "xx" + repeat(".", 22) + "xx" + repeat(".", 80),
+		"long sound then clatter": repeat("x", 25) + repeat(".", 15) + "xx" + repeat(".", 25) + "xx" + repeat(".", 80),
 	} {
 		for _, lim := range []limits{normal, strict} {
 			if n, _ := runWith(lim, script); n != 0 {
@@ -310,7 +309,12 @@ func TestClatterTailDoesNotTrigger(t *testing.T) {
 			}
 		}
 	}
-	// After clatter stops and 1.6s of quiet passes, a deliberate double clap still fires.
+	// Strict (kitchen) holds a 1.5s clatter cooldown across a 600ms pause in clatter (2026-12-10 07:11).
+	kitchenPause := repeat("xx"+repeat(".", 25), 4) + repeat(".", 60) + "xx" + repeat(".", 45) + "xx" + repeat(".", 80)
+	if n, _ := runWith(strict, kitchenPause); n != 0 {
+		t.Errorf("strict clatter + 600ms + 2 hits heard %d double claps, want 0", n)
+	}
+	// After clatter stops and 1.6s of quiet passes, a deliberate double clap still fires on Strict.
 	afterQuiet := repeat("xx"+repeat(".", 25), 4) + repeat(".", 160) + "xx" + repeat(".", 25) + "xx" + repeat(".", 60)
 	if n, _ := runWith(strict, afterQuiet); n != 1 {
 		t.Errorf("double clap after clatter + 1.6s quiet heard %d, want 1", n)
@@ -322,16 +326,64 @@ func TestClatterTailDoesNotTrigger(t *testing.T) {
 	}
 }
 
-// Chained dissimilar kitchen impacts (3+ unlike sounds in rapid succession) enter clatter cooldown so a
-// coincidental matching pair right afterward does not false-trigger.
+// Chained dissimilar kitchen impacts (3+ unlike sounds in rapid succession) enter 1.5s clatter cooldown
+// in Strict mode so a coincidental matching pair right afterward does not false-trigger.
 func TestChainedUnlikeClatterEntersCooldown(t *testing.T) {
 	// 3 unlike hits: q (soft), x (loud), q (soft) -> 2 consecutive unlikes -> enters 1.5s cooldown;
-	// trailing matching xx..xx 500ms later must be suppressed.
+	// trailing matching xx..xx 500ms later must be suppressed in Strict.
 	script := "qq" + repeat(".", 25) + "xx" + repeat(".", 25) + "qq" + repeat(".", 50) + "xx" + repeat(".", 25) + "xx" + repeat(".", 60)
-	for _, lim := range []limits{normal, strict} {
-		if n, _ := runWith(lim, script); n != 0 {
-			t.Errorf("chained unlike clatter heard %d double claps, want 0", n)
+	if n, _ := runWith(strict, script); n != 0 {
+		t.Errorf("strict chained unlike clatter heard %d double claps, want 0", n)
+	}
+}
+
+// Dry bedroom claps on Normal (e.g., white-trash 2026-12-10 20:01) naturally vary 6.5-9.0 dB across
+// 1-2 block direct-path peaks, and a human retry ~1 s after dissimilar impacts must never be trapped
+// in a self-refreshing 1.5 s clatter cooldown.
+func TestNormalDryBedroomVarianceAndRetry(t *testing.T) {
+	r := rand.New(rand.NewPCG(55, 66))
+	// +8.5 dB difference (amp 6000 vs 16000, ~2.67x): must fire on Normal, rejected on Strict.
+	runPair := func(lim limits, a1, a2, gap int) int {
+		d := newDetector(lim)
+		for range 100 {
+			d.add(room(r))
 		}
+		heard := 0
+		for range 2 {
+			if d.add(loud(r, a1)) {
+				heard++
+			}
+		}
+		for range gap {
+			if d.add(room(r)) {
+				heard++
+			}
+		}
+		for range 1 {
+			if d.add(loud(r, a2)) {
+				heard++
+			}
+		}
+		for range 60 {
+			if d.add(room(r)) {
+				heard++
+			}
+		}
+		return heard
+	}
+	if n := runPair(normal, 6000, 16000, 51); n != 1 {
+		t.Errorf("normal +8.5 dB bedroom double clap: heard %d, want 1", n)
+	}
+	if n := runPair(normal, 16000, 6000, 79); n != 1 {
+		t.Errorf("normal -8.5 dB bedroom double clap: heard %d, want 1", n)
+	}
+	if n := runPair(strict, 6000, 16000, 51); n != 0 {
+		t.Errorf("strict +8.5 dB pair: heard %d, want 0", n)
+	}
+	// Retry ~1.0s after 3 unlike hits (>10 dB apart) must NOT be swallowed by a 1.5s cooldown on Normal.
+	retryScript := "qq" + repeat(".", 50) + "xx" + repeat(".", 50) + "qq" + repeat(".", 100) + "xx" + repeat(".", 45) + "xx" + repeat(".", 60)
+	if n, _ := runWith(normal, retryScript); n != 1 {
+		t.Errorf("normal retry 1.0s after unlike hits: heard %d, want 1", n)
 	}
 }
 
