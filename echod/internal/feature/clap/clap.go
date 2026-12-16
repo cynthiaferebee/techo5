@@ -108,13 +108,23 @@ func saveClip(dir string, pcm []byte, p pair) {
 		return
 	}
 	apartMS := p.apart * block * 1000 / 16000
-	name := fmt.Sprintf("clap-%s-db%.0f-b%.2f-sfm%.2f-%dms.wav",
-		time.Now().Format("20060102-150405"),
-		math.Min(p.first.peak, p.second.peak),
-		p.first.bright,
-		math.Min(p.first.sfm, p.second.sfm),
-		apartMS,
-	)
+	var name string
+	if p.first.prob > 0 || p.second.prob > 0 {
+		name = fmt.Sprintf("clap-%s-p%.2f_%.2f-db%.0f-%dms.wav",
+			time.Now().Format("20060102-150405"),
+			p.first.prob, p.second.prob,
+			math.Min(p.first.peak, p.second.peak),
+			apartMS,
+		)
+	} else {
+		name = fmt.Sprintf("clap-%s-db%.0f-b%.2f-sfm%.2f-%dms.wav",
+			time.Now().Format("20060102-150405"),
+			math.Min(p.first.peak, p.second.peak),
+			p.first.bright,
+			math.Min(p.first.sfm, p.second.sfm),
+			apartMS,
+		)
+	}
 	path := filepath.Join(dir, name)
 	if err := audio.WriteWAV(path, pcm, 16000, 1); err != nil {
 		slog.Warn("clap clip write failed", "path", path, "err", err)
@@ -146,10 +156,12 @@ type Clap struct {
 	busy    func() bool
 	heard   func(pair)
 	clipDir string
+	useDSP  bool
 
-	mu      sync.Mutex
-	enabled bool
-	limits  limits
+	mu        sync.Mutex
+	enabled   bool
+	limits    limits
+	neuralCfg neuralConfig
 	wake    chan struct{}
 
 	// played is when the loopback last carried a sound (monoOf), in UnixNano.
@@ -182,7 +194,8 @@ func build() *Clap {
 		}},
 		busy:   busy,
 		heard:  fire,
-		limits: normal,
+		limits:    normal,
+		neuralCfg: neuralNormal,
 		wake:   make(chan struct{}, 1),
 	}
 	component.Bind(c.sense, config.ClapSenses(), c.setSense, config.Set().Microphone().ClapSense)
@@ -212,8 +225,10 @@ func (c *Clap) setSense(v config.ClapSense) config.ClapSense {
 	}
 	c.mu.Lock()
 	c.limits = normal
+	c.neuralCfg = neuralNormal
 	if v == config.ClapStrict {
 		c.limits = strict
+		c.neuralCfg = neuralStrict
 	}
 	c.mu.Unlock()
 	return v
@@ -223,6 +238,12 @@ func (c *Clap) currentLimits() limits {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	return c.limits
+}
+
+func (c *Clap) currentNeuralConfig() neuralConfig {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.neuralCfg
 }
 
 func (c *Clap) set(on bool) {
@@ -253,11 +274,8 @@ func busy() bool {
 // learns is not a clap in its room: how far over the room each peaked, in dB, how bright each started,
 // spectral flatness (SFM) at onset, and the time between them.
 func fire(p pair) {
-	apartMS := p.apart * block * 1000 / 16000 // between the two claps' ends
-	slog.Info("clap gesture: a double clap", "first_db", p.first.peak, "second_db", p.second.peak,
-		"first_bright", p.first.bright, "second_bright", p.second.bright,
-		"first_sfm", p.first.sfm, "second_sfm", p.second.sfm, "apart_ms", apartMS)
-	component.Fire.Emit(component.Event{Name: GestureEvent, Data: map[string]string{
+	apartMS := p.apart * block * 1000 / 16000
+	data := map[string]string{
 		"gesture":           "double_clap",
 		"device":            config.Get().Device.Name,
 		"first_db":          strconv.FormatFloat(p.first.peak, 'f', 1, 64),
@@ -267,7 +285,23 @@ func fire(p pair) {
 		"first_sfm":         strconv.FormatFloat(p.first.sfm, 'f', 2, 64),
 		"second_sfm":        strconv.FormatFloat(p.second.sfm, 'f', 2, 64),
 		"apart_ms":          strconv.Itoa(apartMS),
-	}})
+	}
+	if p.first.prob > 0 || p.second.prob > 0 {
+		data["detector"] = "neural"
+		data["first_prob"] = strconv.FormatFloat(p.first.prob, 'f', 3, 64)
+		data["second_prob"] = strconv.FormatFloat(p.second.prob, 'f', 3, 64)
+		slog.Info("clap gesture: a double clap (neural)",
+			"first_prob", math.Round(p.first.prob*1000)/1000,
+			"second_prob", math.Round(p.second.prob*1000)/1000,
+			"first_db", math.Round(p.first.peak*10)/10,
+			"second_db", math.Round(p.second.peak*10)/10,
+			"apart_ms", apartMS)
+	} else {
+		slog.Info("clap gesture: a double clap", "first_db", p.first.peak, "second_db", p.second.peak,
+			"first_bright", p.first.bright, "second_bright", p.second.bright,
+			"first_sfm", p.first.sfm, "second_sfm", p.second.sfm, "apart_ms", apartMS)
+	}
+	component.Fire.Emit(component.Event{Name: GestureEvent, Data: data})
 }
 
 // Run listens while the switch is on.
@@ -330,10 +364,29 @@ func sounding(refs [][]int16) bool {
 
 // listen takes the microphones' frames a block at a time until the switch goes off or ctx ends.
 func (c *Clap) listen(ctx context.Context, frames <-chan []int16) {
-	d := newDetector(c.currentLimits())
-	d.trace = func(kind string, db, prevDB, bright, sfm float64, blocks, apartMS int) {
-		slog.Info("clap trace", "kind", kind, "db", math.Round(db*10)/10, "prev_db", math.Round(prevDB*10)/10,
-			"bright", math.Round(bright*100)/100, "sfm", math.Round(sfm*100)/100, "blocks", blocks, "apart_ms", apartMS)
+	var nn *neuralDetector
+	var dsp *detector
+	if !c.useDSP {
+		var err error
+		nn, err = newNeuralDetector(c.currentNeuralConfig())
+		if err != nil {
+			slog.Error("neural clap model load failed; falling back to DSP detector", "err", err)
+		} else {
+			slog.Info("clap detector: neural TFLite active")
+			nn.trace = func(kind string, db, prevDB, prob, otherProb float64, apartMS int) {
+				slog.Info("clap trace", "kind", kind,
+					"db", math.Round(db*10)/10, "prev_db", math.Round(prevDB*10)/10,
+					"prob", math.Round(prob*1000)/1000, "other_prob", math.Round(otherProb*1000)/1000,
+					"apart_ms", apartMS)
+			}
+		}
+	}
+	if nn == nil {
+		dsp = newDetector(c.currentLimits())
+		dsp.trace = func(kind string, db, prevDB, bright, sfm float64, blocks, apartMS int) {
+			slog.Info("clap trace", "kind", kind, "db", math.Round(db*10)/10, "prev_db", math.Round(prevDB*10)/10,
+				"bright", math.Round(bright*100)/100, "sfm", math.Round(sfm*100)/100, "blocks", blocks, "apart_ms", apartMS)
+		}
 	}
 	var ring ringBuf
 	pending := make([]int16, 0, block*4)
@@ -367,17 +420,35 @@ func (c *Clap) listen(ctx context.Context, frames <-chan []int16) {
 				}
 				n++
 				if time.Now().Before(quietFrom) {
-					d.reset()
+					if nn != nil {
+						nn.reset()
+					} else {
+						dsp.reset()
+					}
 					continue
 				}
-				d.limits = c.currentLimits()
-				if d.add(b) && c.isOn() {
+				var fired bool
+				var hp pair
+				if nn != nil {
+					nn.cfg = c.currentNeuralConfig()
+					if nn.add(b) {
+						fired = true
+						hp = nn.heard.toPair()
+					}
+				} else {
+					dsp.limits = c.currentLimits()
+					if dsp.add(b) {
+						fired = true
+						hp = dsp.heard
+					}
+				}
+				if fired && c.isOn() {
 					if c.clipDir != "" {
 						pcm := ring.snapshotPCM()
-						p := d.heard
+						p := hp
 						go saveClip(c.clipDir, pcm, p)
 					}
-					c.heard(d.heard)
+					c.heard(hp)
 				}
 			}
 			pending = pending[:copy(pending, pending[used:])]

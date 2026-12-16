@@ -38,6 +38,7 @@ func listenTo(t *testing.T, script string, busy bool) int32 {
 	t.Helper()
 	c := build()
 	c.enabled = true
+	c.useDSP = true
 	var heard atomic.Int32
 	c.heard = func(pair) { heard.Add(1) }
 	c.busy = func() bool { return busy }
@@ -64,6 +65,7 @@ func TestNothingIsHeardWhileTheDeviceIsBusy(t *testing.T) {
 func TestNothingIsHeardWhileTheLoopbackSounds(t *testing.T) {
 	c := build()
 	c.enabled = true
+	c.useDSP = true
 	var heard atomic.Int32
 	c.heard = func(pair) { heard.Add(1) }
 	c.busy = func() bool { return false }

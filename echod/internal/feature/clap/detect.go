@@ -120,6 +120,7 @@ type clap struct {
 	blocks int
 	bright float64
 	sfm    float64
+	prob   float64
 }
 
 // pair is the double clap last heard, for the event: the two claps and the blocks between their ends.
