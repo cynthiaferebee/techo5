@@ -28,9 +28,10 @@ const (
 	nnFMax         = 7600.0
 	nnLogEps       = 1e-6
 
-	// Streaming ring holds 1.0 s (16,000 samples) so any pending peak up to +160 ms post-peak
-	// plus its -40 ms pre-context is always cleanly addressable by absolute sample index.
-	nnRingSize = 16000
+	// Streaming ring holds 1.0 s (16,000 samples) so any pending peak up to +164 ms post-peak
+	// plus its -44 ms pre-context is always cleanly addressable by absolute sample index.
+	nnRingSize    = 16000
+	nnSubHopShift = 64 // +/- 4 ms (half of 8 ms STFT hop) for sub-hop phase smoothing
 )
 
 var (
@@ -206,21 +207,22 @@ type neuralConfig struct {
 
 var (
 	// neuralStrict is for reverberant kitchens (big-mama): tight spacing + high neural confidence.
+	// Focal-loss calibrated thresholds (alpha=0.25, gamma=2.0) with 3-offset (-4/0/+4 ms) mean scoring.
 	neuralStrict = neuralConfig{
 		minOverDB:     20.0,
 		minJumpDB:     6.0,
-		minSingleProb: 0.70,
-		minPairMean:   0.82,
+		minSingleProb: 0.56,
+		minPairMean:   0.62,
 		apartMinMs:    140,
 		apartMaxMs:    420,
 		quietAfterMs:  350,
 	}
-	// neuralNormal is for quieter bedrooms (white-trash): allows wider slow double-clap spacing.
+	// neuralNormal is for dry bedrooms (white-trash): wider slow-clap window, 24 dB quiet-room floor.
 	neuralNormal = neuralConfig{
-		minOverDB:     18.0,
+		minOverDB:     24.0,
 		minJumpDB:     6.0,
-		minSingleProb: 0.65,
-		minPairMean:   0.78,
+		minSingleProb: 0.46,
+		minPairMean:   0.50,
 		apartMinMs:    140,
 		apartMaxMs:    750,
 		quietAfterMs:  350,
@@ -401,18 +403,30 @@ func (d *neuralDetector) add(b []int16) bool {
 		}
 	}
 
-	// Stage 2: Score any pending peaks whose +160 ms post-peak window is now complete.
+	// Stage 2: Score any pending peaks whose +164 ms post-peak window is now complete.
+	// Average across (-4 ms, 0 ms, +4 ms) half-STFT-hop shifts to remove STFT phase sensitivity
+	// on crisp dry-bedroom impulses while reducing single-frame noise false positives.
 	keep := d.pending[:0]
 	for _, pk := range d.pending {
-		if d.totalSample < pk.sampleIdx+nnPostSamples {
+		if d.totalSample < pk.sampleIdx+nnPostSamples+nnSubHopShift {
 			keep = append(keep, pk)
 			continue
 		}
-		d.readRing(pk.sampleIdx-nnPreSamples, d.patchBuf[:])
-		prob, err := d.scorer.Score(d.patchBuf[:])
-		if err != nil {
+		var probSum float64
+		var okCount int
+		for _, off := range [3]int64{-nnSubHopShift, 0, nnSubHopShift} {
+			d.readRing(pk.sampleIdx+off-nnPreSamples, d.patchBuf[:])
+			p, err := d.scorer.Score(d.patchBuf[:])
+			if err != nil {
+				continue
+			}
+			probSum += p
+			okCount++
+		}
+		if okCount == 0 {
 			continue
 		}
+		prob := probSum / float64(okCount)
 		sc := scoredClap{
 			sampleIdx: pk.sampleIdx,
 			peakDB:    pk.peakDB,

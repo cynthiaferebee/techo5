@@ -187,6 +187,20 @@ func TestNeuralHouseBenchmark(t *testing.T) {
 	}
 	t.Logf("White-trash clips triggered: %d/%d", wtTriggers, len(wtFiles))
 
+	// 5b. White-trash real bedroom claps (tested with neuralNormal!)
+	wtRealFiles, _ := filepath.Glob(filepath.Join(corpus, "white-trash-real/*.wav"))
+	sort.Strings(wtRealFiles)
+	t.Logf("=== White-trash REAL bedroom claps (%d, neuralNormal) ===", len(wtRealFiles))
+	wtRealPass := 0
+	for _, p := range wtRealFiles {
+		fires := runStream(t, neuralNormal, loadWAV16k(t, p))
+		if len(fires) > 0 {
+			wtRealPass++
+		}
+		t.Logf("  %-52s -> fires=%d", filepath.Base(p), len(fires))
+	}
+	t.Logf("White-trash real bedroom claps passed: %d/%d", wtRealPass, len(wtRealFiles))
+
 	// 6. Continuous open domestic hard-negative stress test (FSD50K-eval + ESC50 fold 5)
 	evalNegs, _ := filepath.Glob("/Users/cynthia.bai/projects/clap-model/data/fsd50k/neg_eval/*.wav")
 	escNegs, _ := filepath.Glob("/Users/cynthia.bai/projects/clap-model/data/esc50/neg/*__5-*.wav")
